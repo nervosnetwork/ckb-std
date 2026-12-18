@@ -13,6 +13,7 @@ impl Since {
     const LOCK_BY_BLOCK_NUMBER_MASK: u64 = 0x0000_0000_0000_0000;
     const LOCK_BY_EPOCH_MASK: u64 = 0x2000_0000_0000_0000;
     const LOCK_BY_TIMESTAMP_MASK: u64 = 0x4000_0000_0000_0000;
+    const MILLIS_PER_SECOND: u64 = 1000;
 
     pub fn from_block_number(number: u64, absolute: bool) -> Option<Self> {
         if number & Self::FLAGS_MASK != 0 {
@@ -25,8 +26,11 @@ impl Since {
         ))
     }
 
+    /// Creates a timestamp lock from a value in whole seconds.
+    /// Returns `None` above `u64::MAX / 1000` seconds, the largest value
+    /// that fits in a `u64` when decoded to milliseconds.
     pub fn from_timestamp(timestamp: u64, absolute: bool) -> Option<Self> {
-        if timestamp & Self::FLAGS_MASK != 0 {
+        if timestamp > u64::MAX / Self::MILLIS_PER_SECOND {
             return None;
         }
         Some(Self::new(
@@ -81,13 +85,17 @@ impl Since {
                 EpochNumberWithFraction::from_full_value(value),
             )),
             //0b0100_0000
-            Self::LOCK_BY_TIMESTAMP_MASK => Some(LockValue::Timestamp(value * 1000)),
+            Self::LOCK_BY_TIMESTAMP_MASK => value
+                .checked_mul(Self::MILLIS_PER_SECOND)
+                .map(LockValue::Timestamp),
             _ => None,
         }
     }
 
     /// Given the base commitment block, this method converts a relative since
     /// value to an absolute since value for later comparison.
+    /// Timestamp thresholds are rounded up to whole seconds so the lock never
+    /// expires early. Returns `None` if addition or rounding overflows.
     #[cfg(feature = "ckb-types")]
     pub fn to_absolute_value(self, base_block: ckb_types::packed::Header) -> Option<Self> {
         debug_assert!(self.is_relative());
@@ -102,9 +110,12 @@ impl Since {
             Some(LockValue::BlockNumber(number)) => to_le_u64(&base_block.raw().number())
                 .checked_add(number)
                 .and_then(|block_number| Self::from_block_number(block_number, true)),
-            Some(LockValue::Timestamp(timestamp)) => to_le_u64(&base_block.raw().timestamp())
-                .checked_add(timestamp)
-                .and_then(|timestamp| Self::from_timestamp(timestamp, true)),
+            Some(LockValue::Timestamp(delay_ms)) => {
+                let threshold_ms = to_le_u64(&base_block.raw().timestamp())
+                    .checked_add(delay_ms)?
+                    .checked_next_multiple_of(Self::MILLIS_PER_SECOND)?;
+                Self::from_timestamp(threshold_ms / Self::MILLIS_PER_SECOND, true)
+            }
             Some(LockValue::EpochNumberWithFraction(epoch)) => {
                 let base_epoch = EpochNumberWithFraction::from_full_value(
                     to_le_u64(&base_block.raw().epoch()) & Self::VALUE_MASK,
@@ -140,6 +151,7 @@ impl PartialOrd for Since {
 pub enum LockValue {
     BlockNumber(u64),
     EpochNumberWithFraction(EpochNumberWithFraction),
+    /// Timestamp or delay in milliseconds.
     Timestamp(u64),
 }
 
