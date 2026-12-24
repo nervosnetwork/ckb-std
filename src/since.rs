@@ -1,7 +1,10 @@
-use core::cmp::Ordering;
+use core::{
+    cmp::Ordering,
+    hash::{Hash, Hasher},
+};
 
 /// Transaction input's since field
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct Since(u64);
 
 impl Since {
@@ -13,6 +16,7 @@ impl Since {
     const LOCK_BY_BLOCK_NUMBER_MASK: u64 = 0x0000_0000_0000_0000;
     const LOCK_BY_EPOCH_MASK: u64 = 0x2000_0000_0000_0000;
     const LOCK_BY_TIMESTAMP_MASK: u64 = 0x4000_0000_0000_0000;
+    const MILLIS_PER_SECOND: u64 = 1000;
 
     pub fn from_block_number(number: u64, absolute: bool) -> Option<Self> {
         if number & Self::FLAGS_MASK != 0 {
@@ -25,8 +29,11 @@ impl Since {
         ))
     }
 
+    /// Creates a timestamp lock from a value in whole seconds.
+    /// Returns `None` above `u64::MAX / 1000` seconds, the largest value
+    /// that fits in a `u64` when decoded to milliseconds.
     pub fn from_timestamp(timestamp: u64, absolute: bool) -> Option<Self> {
-        if timestamp & Self::FLAGS_MASK != 0 {
+        if timestamp > u64::MAX / Self::MILLIS_PER_SECOND {
             return None;
         }
         Some(Self::new(
@@ -81,16 +88,25 @@ impl Since {
                 EpochNumberWithFraction::from_full_value(value),
             )),
             //0b0100_0000
-            Self::LOCK_BY_TIMESTAMP_MASK => Some(LockValue::Timestamp(value * 1000)),
+            Self::LOCK_BY_TIMESTAMP_MASK => value
+                .checked_mul(Self::MILLIS_PER_SECOND)
+                .map(LockValue::Timestamp),
             _ => None,
         }
     }
 
     /// Given the base commitment block, this method converts a relative since
     /// value to an absolute since value for later comparison.
+    ///
+    /// An already absolute value is returned unchanged. Timestamp thresholds
+    /// are rounded up to whole seconds so the lock never expires early.
+    /// Returns `None` if the lock value cannot be decoded, or if addition or
+    /// rounding overflows.
     #[cfg(feature = "ckb-types")]
     pub fn to_absolute_value(self, base_block: ckb_types::packed::Header) -> Option<Self> {
-        debug_assert!(self.is_relative());
+        if self.is_absolute() {
+            return Some(self);
+        }
 
         let to_le_u64 = |v: &ckb_types::packed::Uint64| {
             let mut tmp = [0u8; 8];
@@ -102,9 +118,12 @@ impl Since {
             Some(LockValue::BlockNumber(number)) => to_le_u64(&base_block.raw().number())
                 .checked_add(number)
                 .and_then(|block_number| Self::from_block_number(block_number, true)),
-            Some(LockValue::Timestamp(timestamp)) => to_le_u64(&base_block.raw().timestamp())
-                .checked_add(timestamp)
-                .and_then(|timestamp| Self::from_timestamp(timestamp, true)),
+            Some(LockValue::Timestamp(delay_ms)) => {
+                let threshold_ms = to_le_u64(&base_block.raw().timestamp())
+                    .checked_add(delay_ms)?
+                    .checked_next_multiple_of(Self::MILLIS_PER_SECOND)?;
+                Self::from_timestamp(threshold_ms / Self::MILLIS_PER_SECOND, true)
+            }
             Some(LockValue::EpochNumberWithFraction(epoch)) => {
                 let base_epoch = EpochNumberWithFraction::from_full_value(
                     to_le_u64(&base_block.raw().epoch()) & Self::VALUE_MASK,
@@ -112,6 +131,26 @@ impl Since {
                 Some(Self::from_epoch((epoch + base_epoch)?, true))
             }
             _ => None,
+        }
+    }
+}
+
+impl PartialEq for Since {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == other.0 {
+            return true;
+        }
+        if self.flags() != other.flags() {
+            return false;
+        }
+        match (self.extract_lock_value(), other.extract_lock_value()) {
+            (Some(LockValue::BlockNumber(a)), Some(LockValue::BlockNumber(b))) => a == b,
+            (Some(LockValue::Timestamp(a)), Some(LockValue::Timestamp(b))) => a == b,
+            (
+                Some(LockValue::EpochNumberWithFraction(a)),
+                Some(LockValue::EpochNumberWithFraction(b)),
+            ) => a == b,
+            _ => false,
         }
     }
 }
@@ -140,6 +179,7 @@ impl PartialOrd for Since {
 pub enum LockValue {
     BlockNumber(u64),
     EpochNumberWithFraction(EpochNumberWithFraction),
+    /// Timestamp or delay in milliseconds.
     Timestamp(u64),
 }
 
@@ -169,8 +209,20 @@ impl LockValue {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash)]
+/// An epoch number with a fractional index.
+///
+/// Equality, ordering, and hashing compare the epoch number and the fractional
+/// part `index / length` instead of the packed bits, so equivalent fractions
+/// such as `1/2` and `2/4` are equal. [`Self::full_value`] still returns the
+/// original encoding. A zero length is normalized to index `0` and length `1`.
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct EpochNumberWithFraction(u64);
+
+impl Default for EpochNumberWithFraction {
+    fn default() -> Self {
+        Self::new_unchecked(0, 0, 1)
+    }
+}
 
 impl EpochNumberWithFraction {
     pub const NUMBER_OFFSET: usize = 0;
@@ -228,6 +280,15 @@ impl EpochNumberWithFraction {
         (self.0 >> Self::LENGTH_OFFSET) & Self::LENGTH_MASK
     }
 
+    fn normalized(self) -> (u64, u64, u64) {
+        let length = self.length();
+        if length == 0 {
+            (self.number(), 0, 1)
+        } else {
+            (self.number(), self.index(), length)
+        }
+    }
+
     pub fn full_value(self) -> u64 {
         self.0
     }
@@ -247,16 +308,37 @@ impl EpochNumberWithFraction {
     }
 }
 
+impl PartialEq for EpochNumberWithFraction {
+    fn eq(&self, other: &Self) -> bool {
+        let (self_number, self_index, self_length) = self.normalized();
+        let (other_number, other_index, other_length) = other.normalized();
+        self_number == other_number
+            && (self_index as u128) * (other_length as u128)
+                == (other_index as u128) * (self_length as u128)
+    }
+}
+
+impl Hash for EpochNumberWithFraction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (number, index, length) = self.normalized();
+        let divisor = gcd::binary_u64(index, length);
+        number.hash(state);
+        (index / divisor).hash(state);
+        (length / divisor).hash(state);
+    }
+}
+
 impl PartialOrd for EpochNumberWithFraction {
     fn partial_cmp(&self, other: &EpochNumberWithFraction) -> Option<Ordering> {
-        if self.number() < other.number() {
-            Some(Ordering::Less)
-        } else if self.number() > other.number() {
-            Some(Ordering::Greater)
-        } else {
-            let block_a = (self.index() as u128) * (other.length() as u128);
-            let block_b = (other.index() as u128) * (self.length() as u128);
-            block_a.partial_cmp(&block_b)
+        let (self_number, self_index, self_length) = self.normalized();
+        let (other_number, other_index, other_length) = other.normalized();
+        match self_number.cmp(&other_number) {
+            Ordering::Equal => {
+                let block_a = (self_index as u128) * (other_length as u128);
+                let block_b = (other_index as u128) * (self_length as u128);
+                block_a.partial_cmp(&block_b)
+            }
+            ordering => Some(ordering),
         }
     }
 }
@@ -265,11 +347,13 @@ impl core::ops::Add for EpochNumberWithFraction {
     type Output = Option<EpochNumberWithFraction>;
 
     fn add(self, rhs: EpochNumberWithFraction) -> Self::Output {
-        let mut number = self.number().checked_add(rhs.number())?;
+        let (self_number, self_index, self_length) = self.normalized();
+        let (rhs_number, rhs_index, rhs_length) = rhs.normalized();
+        let mut number = self_number.checked_add(rhs_number)?;
 
-        let mut numerator = ((self.index() as u128) * (rhs.length() as u128))
-            .checked_add((rhs.index() as u128) * (self.length() as u128))?;
-        let mut denominator = (self.length() as u128) * (rhs.length() as u128);
+        let mut numerator = ((self_index as u128) * (rhs_length as u128))
+            .checked_add((rhs_index as u128) * (self_length as u128))?;
+        let mut denominator = (self_length as u128) * (rhs_length as u128);
         let divisor = gcd::binary_u128(numerator, denominator);
         debug_assert!(numerator % divisor == 0);
         debug_assert!(denominator % divisor == 0);
